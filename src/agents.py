@@ -5,79 +5,147 @@ from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_core.prompts import ChatPromptTemplate
 
 
+# =========================================================
+# ENVIRONMENT
+# =========================================================
+
+# Load environment variables such as GOOGLE_API_KEY.
 load_dotenv()
 
 
-# Define the structured output for CV analysis.
+# =========================================================
+# CV ANALYSIS MODEL
+# =========================================================
+
+# Structured output produced by the CV analysis agent.
 class CandidateProfile(BaseModel):
     name: str = Field(
         description="Candidate's full name"
     )
+
     skills: list[str] = Field(
-        description="Technical and professional skills"
+        description="Technical and professional skills explicitly mentioned in the CV"
     )
+
     experience: list[str] = Field(
         description="Work experience explicitly mentioned in the CV"
     )
+
     projects: list[str] = Field(
         description="Projects explicitly mentioned in the CV"
     )
+
     education: list[str] = Field(
         description="Education qualifications explicitly mentioned in the CV"
     )
 
 
-# Define the structured output for JD analysis.
+# =========================================================
+# JOB DESCRIPTION ANALYSIS MODEL
+# =========================================================
+
+# Structured output produced by the JD analysis agent.
 class JobDescription(BaseModel):
     required_skills: list[str] = Field(
         description="Skills explicitly required by the job description"
     )
+
     preferred_skills: list[str] = Field(
         description="Preferred or nice-to-have skills explicitly mentioned"
     )
+
     responsibilities: list[str] = Field(
         description="Main responsibilities mentioned in the job description"
     )
+
     experience: list[str] = Field(
         description="Experience requirements explicitly mentioned"
     )
 
 
-# Define the structure of each planned interview question.
+# =========================================================
+# INTERVIEW QUESTION MODEL
+# =========================================================
+
+# Each planned question now contains not only the question itself,
+# but also the hidden evaluation reference that will later be used
+# to judge the candidate's answer.
+#
+# IMPORTANT:
+# expected_answer and evaluation_criteria are backend-only data.
+# They should NOT be shown to the candidate.
 class InterviewQuestion(BaseModel):
     topic: str = Field(
         description="Technical topic being assessed"
     )
+
     difficulty: str = Field(
         description="Question difficulty: easy, medium, or hard"
     )
+
     question: str = Field(
-        description="The interview question"
+        description="The interview question shown to the candidate"
     )
+
     reason: str = Field(
         description="Why this question is relevant to the candidate and JD"
     )
 
+    expected_answer: str = Field(
+        description=(
+            "Reference answer describing the technically correct "
+            "answer expected from a strong candidate"
+        )
+    )
 
-# Define the structured output for evaluating a candidate's answer.
+    evaluation_criteria: list[str] = Field(
+        description=(
+            "Specific concepts or points that should be considered "
+            "when evaluating the candidate's answer"
+        )
+    )
+
+
+# =========================================================
+# ANSWER EVALUATION MODEL
+# =========================================================
+
+# Structured output produced by the answer evaluator.
 class AnswerEvaluation(BaseModel):
     score: int = Field(
-        description="Score from 0 to 10"
-    )
-    correctness: str = Field(
-        description="How technically correct the answer is"
-    )
-    strengths: list[str] = Field(
-        description="Strong points in the candidate's answer"
-    )
-    weaknesses: list[str] = Field(
-        description="Missing or incorrect points"
-    )
-    feedback: str = Field(
-        description="Concise constructive feedback"
+        ge=0,
+        le=10,
+        description="Overall technical answer score from 0 to 10"
     )
 
-# Store the complete context of an evaluated interview answer.
+    correctness: str = Field(
+        description=(
+            "Assessment of whether the candidate's answer is "
+            "technically correct, partially correct, or incorrect"
+        )
+    )
+
+    strengths: list[str] = Field(
+        description="Strong technical points demonstrated in the answer"
+    )
+
+    weaknesses: list[str] = Field(
+        description="Missing, incorrect, unclear, or weak technical points"
+    )
+
+    feedback: str = Field(
+        description="Concise constructive feedback for the candidate"
+    )
+
+
+# =========================================================
+# EVALUATION RECORD
+# =========================================================
+
+# Stores the complete evidence for one evaluated interview answer.
+#
+# Keeping the original question + answer + evaluation together makes
+# the final report traceable and auditable.
 class EvaluationRecord(BaseModel):
     question: str
     topic: str
@@ -85,42 +153,58 @@ class EvaluationRecord(BaseModel):
     answer: str
     evaluation: AnswerEvaluation
 
-# Define the complete interview plan.
+
+# =========================================================
+# INTERVIEW PLAN MODEL
+# =========================================================
+
+# Complete ordered interview plan generated by the question planner.
 class InterviewPlan(BaseModel):
     questions: list[InterviewQuestion] = Field(
         description="Ordered list of interview questions"
     )
 
 
-# Initialize the Gemini LLM used by all interview agents.
+# =========================================================
+# GEMINI LLM
+# =========================================================
+
+# Gemini is used for CV analysis, JD analysis, question planning,
+# and answer evaluation.
+#
+# The API key is loaded from the environment by load_dotenv().
 llm = ChatGoogleGenerativeAI(
     model="gemini-3.6-flash",
 )
 
 
-# -------------------------
+# =========================================================
 # CV ANALYST
-# -------------------------
+# =========================================================
 
 cv_prompt = ChatPromptTemplate.from_messages(
     [
         (
             "system",
-            """You are a CV Analyst.
+            """
+You are a CV Analyst.
 
 Analyze the candidate CV and extract only information explicitly
 present in the CV.
 
-Do not invent or assume information.
+Rules:
+- Do not invent information.
+- Do not infer skills that are not explicitly supported.
+- Do not exaggerate experience.
+- Keep the extracted information concise.
 
 Return:
 - candidate name
-- technical skills
+- technical and professional skills
 - work experience
 - projects
 - education
-
-Keep the output structured and concise.""",
+""",
         ),
         (
             "human",
@@ -130,32 +214,38 @@ Keep the output structured and concise.""",
 )
 
 
+# Convert Gemini output into the CandidateProfile Pydantic model.
 cv_chain = (
     cv_prompt
     | llm.with_structured_output(CandidateProfile)
 )
 
 
-# -------------------------
+# =========================================================
 # JOB DESCRIPTION ANALYST
-# -------------------------
+# =========================================================
 
 jd_prompt = ChatPromptTemplate.from_messages(
     [
         (
             "system",
-            """You are a Job Description Analyst.
+            """
+You are a Job Description Analyst.
 
 Analyze the job description and extract only information explicitly
 present in the job description.
 
-Do not invent or assume requirements.
+Rules:
+- Do not invent requirements.
+- Do not infer requirements that are not stated.
+- Separate required skills from preferred skills.
+- Keep the extracted information concise.
 
 Return structured information about:
 - required skills
 - preferred skills
 - responsibilities
-- experience requirements.
+- experience requirements
 """,
         ),
         (
@@ -166,49 +256,111 @@ Return structured information about:
 )
 
 
+# Convert Gemini output into the JobDescription Pydantic model.
 jd_chain = (
     jd_prompt
     | llm.with_structured_output(JobDescription)
 )
 
 
-# -------------------------
+# =========================================================
 # QUESTION PLANNER
-# -------------------------
+# =========================================================
 
 question_planner_prompt = ChatPromptTemplate.from_messages(
     [
         (
             "system",
-            """You are an Interview Question Planner.
+            """
+You are an expert technical Interview Question Planner.
 
-Create an interview plan based strictly on:
+Create a structured interview plan based strictly on:
 
 1. The candidate's CV profile.
 2. The job description requirements.
 3. The interview configuration.
 
-Planning rules:
+=========================================================
+INTERVIEW PLANNING RULES
+=========================================================
 
-- Generate exactly the number of questions specified by total_questions.
+- Generate exactly the number of questions specified by
+  total_questions.
+
 - Follow the specified difficulty distribution exactly.
+
+- Respect minimum_questions_per_topic.
+
 - Prioritize skills that are both:
   - relevant to the job description
   - supported by the candidate's CV.
-- Identify important JD requirements that are missing or weak in the CV.
-- Include questions that verify missing or weak required skills.
-- Respect minimum_questions_per_topic.
-- Questions must be relevant to the candidate's actual CV and the target role.
-- Do not invent candidate experience.
-- Do not assume skills that are not present in the CV.
-- Questions should progress from easier to harder where appropriate.
-- For every question, explain why it is relevant.
 
-Return only the structured interview plan.""",
+- Identify important JD requirements that are missing or weak
+  in the candidate's CV.
+
+- Include questions that verify missing or weak required skills
+  where appropriate.
+
+- Questions must be relevant to the target technical role.
+
+- Do not invent candidate experience.
+
+- Do not assume the candidate has a skill simply because it appears
+  in the JD.
+
+- Questions should progress from easier to harder where appropriate.
+
+=========================================================
+EXPECTED ANSWER GENERATION
+=========================================================
+
+For EVERY question, also generate:
+
+1. expected_answer
+
+This must describe what a technically strong answer should contain.
+
+2. evaluation_criteria
+
+This must contain a concise list of specific technical concepts,
+facts, reasoning steps, or practical points that an evaluator
+should look for.
+
+The evaluation criteria should be specific to the question.
+
+Do NOT create generic criteria such as:
+- "Answer should be good"
+- "Candidate should explain clearly"
+
+Instead use criteria such as:
+- "Explains that RAG retrieves relevant external information"
+- "Explains that retrieved context is provided to the LLM"
+- "Explains why grounding can reduce unsupported answers"
+
+=========================================================
+IMPORTANT
+=========================================================
+
+expected_answer and evaluation_criteria are internal evaluation
+references.
+
+They will NOT be shown to the candidate.
+
+They exist so that the answer evaluator can compare the candidate's
+response against a consistent technical reference.
+
+Do not require the candidate to use the exact wording of
+expected_answer.
+
+Equivalent technically correct explanations must receive credit.
+
+Return only the structured interview plan.
+""",
         ),
         (
             "human",
-            """Candidate Profile:
+            """
+Candidate Profile:
 {candidate_profile}
 
 Job Description:
@@ -222,42 +374,139 @@ Interview Configuration:
 )
 
 
+# Generate the complete structured interview plan.
 question_planner_chain = (
     question_planner_prompt
     | llm.with_structured_output(InterviewPlan)
 )
 
 
-# -------------------------
+# =========================================================
 # ANSWER EVALUATOR
-# -------------------------
+# =========================================================
 
 evaluation_prompt = ChatPromptTemplate.from_messages(
     [
         (
             "system",
-            """You are an expert technical interviewer.
+            """
+You are an expert technical interviewer evaluating a candidate's
+answer.
 
-Evaluate the candidate's answer to the interview question.
+Your evaluation must be evidence-based.
 
-Consider:
-- Technical correctness
-- Relevance to the question
-- Depth of understanding
-- Accuracy of terminology
-- Whether important concepts are missing
+The candidate's answer MUST be evaluated against:
+- the interview question
+- the topic
+- the difficulty
+- the expected answer
+- the evaluation criteria
 
-Be fair and do not penalize the candidate for minor wording issues.
+=========================================================
+EVALUATION PRINCIPLES
+=========================================================
 
-Give a score from 0 to 10.
+1. TECHNICAL CORRECTNESS
 
-Do not invent information about the candidate.
+Determine whether the candidate's statements are technically correct.
 
-Return only the structured evaluation.""",
+Incorrect technical claims must reduce the score.
+
+2. CONCEPTUAL UNDERSTANDING
+
+Check whether the candidate demonstrates understanding of the
+underlying concept rather than merely repeating keywords.
+
+3. RELEVANCE
+
+The answer must address the actual interview question.
+
+An unrelated answer should receive a low score even if the answer
+contains technically correct information.
+
+4. DEPTH
+
+Consider how completely the candidate explains the required concept.
+
+A short but correct answer can receive reasonable credit, but an
+answer missing important concepts should not receive a high score.
+
+5. EVALUATION CRITERIA
+
+Use the supplied evaluation criteria as the main checklist.
+
+Do NOT require every criterion if the candidate gives an equivalent
+technically correct explanation.
+
+6. EXPECTED ANSWER
+
+Use expected_answer as a reference, NOT as an exact string to match.
+
+Equivalent wording and alternative technically valid explanations
+must receive credit.
+
+7. DO NOT INVENT
+
+Only evaluate evidence present in the candidate's answer.
+
+Do not assume that the candidate knows something they did not
+demonstrate.
+
+=========================================================
+SCORE GUIDELINES
+=========================================================
+
+0-1:
+- No meaningful answer
+- "Don't know"
+- Completely irrelevant response
+- Fundamentally incorrect response
+
+2-3:
+- Very limited understanding
+- Major technical errors
+- Only a small relevant point
+
+4-5:
+- Partial understanding
+- Some correct concepts
+- Important gaps or inaccuracies
+
+6-7:
+- Mostly correct
+- Good understanding
+- Some missing depth or minor inaccuracies
+
+8-9:
+- Strong technically correct answer
+- Covers most important evaluation criteria
+- Demonstrates good understanding and useful detail
+
+10:
+- Excellent answer
+- Technically correct and comprehensive
+- Covers the important evaluation criteria
+- Demonstrates strong reasoning/depth where appropriate
+
+IMPORTANT:
+
+Do NOT give a high score simply because the candidate used
+technical keywords.
+
+Do NOT give 8/10 by default.
+
+Very short, irrelevant, or "Don't know" answers must receive
+appropriately low scores.
+
+Be fair about wording and grammar.
+
+Return only the structured evaluation.
+""",
         ),
         (
             "human",
-            """Interview Question:
+            """
+Interview Question:
 {question}
 
 Topic:
@@ -265,6 +514,12 @@ Topic:
 
 Difficulty:
 {difficulty}
+
+Expected Answer:
+{expected_answer}
+
+Evaluation Criteria:
+{evaluation_criteria}
 
 Candidate Answer:
 {answer}
@@ -274,6 +529,7 @@ Candidate Answer:
 )
 
 
+# Generate a structured AnswerEvaluation object.
 evaluation_chain = (
     evaluation_prompt
     | llm.with_structured_output(AnswerEvaluation)

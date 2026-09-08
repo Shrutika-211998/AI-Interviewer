@@ -20,6 +20,13 @@ class InterviewState(TypedDict):
 
     current_topic: str
     current_difficulty: str
+    # Hidden reference used by the evaluator.
+    # This is never shown to the candidate.
+    current_expected_answer: str
+
+    # Specific concepts the evaluator should check in the candidate's answer.
+    # This avoids relying only on keyword matching.
+    current_evaluation_criteria: list[str]
 
     question_history: list[dict[str, Any]]
     evaluation_history: list[Any]            ## Store structured evaluation results for every answered question.
