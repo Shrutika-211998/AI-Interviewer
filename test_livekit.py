@@ -6,7 +6,6 @@ from livekit import api
 
 load_dotenv()
 
-
 async def main():
     lk = api.LiveKitAPI(
         url=os.getenv("LIVEKIT_URL"),

@@ -74,6 +74,83 @@ BACKEND_URL = os.getenv(
 )
 
 
+# ===============================
+"""Voice AI Interviewer - Debug Version
+
+Architecture:
+
+Candidate
+   ↓
+LiveKit
+   ↓
+Gemini Transcribe Live (STT)
+   ↓
+FastAPI
+   ↓
+LangGraph  ← Interview brain
+   ↓
+Next Question / Final Result
+   ↓
+LiveKit Inference TTS
+   ↓
+Candidate
+
+IMPORTANT:
+- LangGraph is the interview brain.
+- This file handles voice + API communication.
+- Debug logs are intentionally detailed so we can find latency.
+- The frontend and LangGraph remain the source of truth for the interview.
+- Candidate answers are buffered before being sent to the backend.
+"""
+
+import asyncio
+import os
+import time
+from datetime import datetime
+
+import httpx
+from dotenv import load_dotenv
+
+from livekit import agents
+from livekit.agents import (
+    Agent,
+    AgentServer,
+    AgentSession,
+    AgentStateChangedEvent,
+    JobContext,
+    UserInputTranscribedEvent,
+    UserStateChangedEvent,
+    inference,
+)
+from livekit.plugins import google
+
+
+# =========================================================
+# ENVIRONMENT
+# =========================================================
+
+# Load values from the .env file:
+#
+# GOOGLE_API_KEY
+# LIVEKIT_URL
+# LIVEKIT_API_KEY
+# LIVEKIT_API_SECRET
+# BACKEND_URL (optional)
+#
+load_dotenv()
+
+
+# =========================================================
+# CONFIGURATION
+# =========================================================
+
+# FastAPI backend where LangGraph is running.
+BACKEND_URL = os.getenv(
+    "BACKEND_URL",
+    "http://127.0.0.1:8000",
+)
+
+
 # =========================================================
 # ANSWER BUFFER CONFIGURATION
 # =========================================================
@@ -620,23 +697,31 @@ async def entrypoint(ctx: JobContext):
 
 
     # =====================================================
-    # GEMINI TRANSCRIBE LIVE - STT
+    # DIRECT GOOGLE GEMINI STT
     # =====================================================
 
-    # LiveKit Inference Gemini Transcribe Live is used
-    # for realtime streaming transcription.
+    # Use the Google plugin directly with GOOGLE_API_KEY.
+    # This bypasses LiveKit Inference, which is the path
+    # currently returning HTTP 429 in our project.
+    #
+    # Gemini STT through the Google plugin is non-streaming.
+    # AgentSession uses its built-in VAD to collect a complete
+    # speech segment before sending it to Gemini.
 
     log_event(
-        "Creating Gemini Transcribe Live STT..."
+        "Creating direct Google Gemini STT..."
     )
+    print("DEBUG: Creating STT with direct Google API")
+    print("DEBUG: STT model = gemini-3.6-flash")
 
-    stt = inference.STT(
-        model="google/gemini-3.5-transcribe-live",
-        language="en",
+    stt = google.STT(
+        model="gemini-3.6-flash",
+        api_key=os.getenv("GOOGLE_API_KEY"),
+        languages=["en-US"],
     )
 
     log_event(
-        "Gemini Transcribe Live STT created "
+        "Direct Google Gemini STT created "
         f"in {elapsed(session_start):.3f}s"
     )
 
@@ -654,6 +739,9 @@ async def entrypoint(ctx: JobContext):
     log_event(
         "Creating LiveKit Inference TTS..."
     )
+
+    print("DEBUG: Creating TTS with LiveKit Inference")
+    print("DEBUG: TTS model = inworld/inworld-tts-2")
 
     tts = inference.TTS(
         model="inworld/inworld-tts-2",

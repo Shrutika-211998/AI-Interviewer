@@ -43,12 +43,13 @@ langgraph-checkpoint==4.2.0
 langgraph-prebuilt==1.1.0
 langgraph-sdk==0.4.2
 langsmith==0.10.18
-livekit==1.1.15
-livekit-agents==1.7.1
+livekit==1.1.17
+livekit-agents==1.8.0
 livekit-api==1.2.1
 livekit-blingfire==1.1.0
 livekit-local-inference==0.2.7
 livekit-plugins-google==1.7.1
+livekit-plugins-noise-cancellation==0.3.0
 livekit-plugins-openai==1.7.1
 livekit-protocol==1.1.26
 markdown-it-py==4.2.0

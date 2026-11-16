@@ -15,17 +15,28 @@ function App() {
   });
 
   const [screen, setScreen] = useState("setup");
+
   const [cvFile, setCvFile] = useState(null);
   const [jdFile, setJdFile] = useState(null);
 
   const [sessionId, setSessionId] = useState("");
+
+  // Current LangGraph interview state.
   const [question, setQuestion] = useState("");
   const [topic, setTopic] = useState("");
   const [difficulty, setDifficulty] = useState("");
+  const [interviewStage, setInterviewStage] = useState("");
+  const [questionType, setQuestionType] = useState("");
+  const [questionId, setQuestionId] = useState("");
+  const [parentQuestionId, setParentQuestionId] = useState("");
+  const [questionIndex, setQuestionIndex] = useState(0);
+  const [followUpCount, setFollowUpCount] = useState(0);
+
   const [answer, setAnswer] = useState("");
   const [questionNumber, setQuestionNumber] = useState(1);
 
   const [result, setResult] = useState(null);
+
   const [loading, setLoading] = useState(false);
   const [endingInterview, setEndingInterview] = useState(false);
   const [showStopModal, setShowStopModal] = useState(false);
@@ -39,6 +50,13 @@ function App() {
   const audioElementsRef = useRef([]);
   const mainRef = useRef(null);
 
+  // Prevent multiple answer requests from being sent at the same time.
+  const processingAnswerRef = useRef(false);
+
+  // ---------------------------------------------------------------------------
+  // Theme
+  // ---------------------------------------------------------------------------
+
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
     localStorage.setItem("intervue-theme", theme);
@@ -47,6 +65,10 @@ function App() {
   const toggleTheme = () => {
     setTheme((current) => (current === "dark" ? "light" : "dark"));
   };
+
+  // ---------------------------------------------------------------------------
+  // API response helper
+  // ---------------------------------------------------------------------------
 
   const readResponse = async (response) => {
     const contentType = response.headers.get("content-type") || "";
@@ -75,10 +97,58 @@ function App() {
     throw new Error("Server returned an unexpected response format.");
   };
 
-  // Disconnect LiveKit and remove attached audio elements when the interview ends.
-  // Keeping cleanup in one function prevents stale microphone/room connections.
+  // ---------------------------------------------------------------------------
+  // Apply LangGraph state to frontend
+  // ---------------------------------------------------------------------------
+
+  const applyInterviewState = (data) => {
+    /*
+     * LangGraph is the source of truth.
+     * The frontend only displays the state returned by the backend.
+     */
+
+    setQuestion(data.current_question || "");
+    setTopic(data.current_topic || "");
+    setDifficulty(data.current_difficulty || "");
+
+    setInterviewStage(data.interview_stage || "");
+    setQuestionType(data.current_question_type || "");
+    setQuestionId(data.current_question_id || "");
+    setParentQuestionId(data.current_parent_question_id || "");
+
+    setQuestionIndex(
+      Number.isFinite(Number(data.current_question_index))
+        ? Number(data.current_question_index)
+        : 0
+    );
+
+    setFollowUpCount(
+      Number.isFinite(Number(data.current_follow_up_count))
+        ? Number(data.current_follow_up_count)
+        : 0
+    );
+
+    /*
+     * Primary technical questions use the LangGraph question index.
+     * Introduction and follow-up questions should not increment the
+     * displayed primary question number.
+     */
+    if (data.current_question_type === "primary") {
+      setQuestionNumber(
+        Number.isFinite(Number(data.current_question_index))
+          ? Number(data.current_question_index) + 1
+          : 1
+      );
+    }
+  };
+
+  // ---------------------------------------------------------------------------
+  // LiveKit cleanup
+  // ---------------------------------------------------------------------------
+
   const cleanupLiveKit = async () => {
     console.log("[APP DEBUG] Cleaning up LiveKit connection.");
+
     if (roomRef.current) {
       try {
         await roomRef.current.disconnect();
@@ -106,14 +176,20 @@ function App() {
     setInterviewerSpeaking(false);
   };
 
+  // ---------------------------------------------------------------------------
+  // LiveKit connection
+  // ---------------------------------------------------------------------------
+
   const connectToLiveKit = async (roomName) => {
     try {
       console.log("[APP DEBUG] Connecting to LiveKit:", roomName);
+
       setError("");
 
       const response = await fetch(
-  `${API_URL}/livekit/token?room=${encodeURIComponent(roomName)}`
-);
+        `${API_URL}/livekit/token?room=${encodeURIComponent(roomName)}`
+      );
+
       const data = await readResponse(response);
 
       if (!response.ok) {
@@ -130,9 +206,10 @@ function App() {
 
       const room = new Room();
 
+      // Attach AI interviewer audio to the browser.
       room.on(
         RoomEvent.TrackSubscribed,
-        (track, publication, participant) => {
+        (track) => {
           if (track.kind === Track.Kind.Audio) {
             const audioElement = track.attach();
 
@@ -141,6 +218,8 @@ function App() {
 
             document.body.appendChild(audioElement);
             audioElementsRef.current.push(audioElement);
+
+            console.log("[APP DEBUG] Interviewer audio track attached.");
           }
         }
       );
@@ -154,6 +233,7 @@ function App() {
         }
       );
 
+      // Detect when the remote interviewer is speaking.
       room.on(
         RoomEvent.ActiveSpeakersChanged,
         (speakers) => {
@@ -166,6 +246,8 @@ function App() {
       );
 
       room.on(RoomEvent.Disconnected, () => {
+        console.log("[APP DEBUG] LiveKit disconnected.");
+
         setVoiceConnected(false);
         setMicEnabled(false);
         setInterviewerSpeaking(false);
@@ -177,12 +259,16 @@ function App() {
 
       setVoiceConnected(true);
 
+      // Enable candidate microphone automatically.
       await room.localParticipant.setMicrophoneEnabled(true);
 
       setMicEnabled(true);
-      console.log("[APP DEBUG] LiveKit connected and microphone enabled.");
+
+      console.log(
+        "[APP DEBUG] LiveKit connected and microphone enabled."
+      );
     } catch (err) {
-      console.error("LiveKit connection error:", err);
+      console.error("[APP DEBUG] LiveKit connection error:", err);
 
       setVoiceConnected(false);
       setMicEnabled(false);
@@ -194,9 +280,16 @@ function App() {
     }
   };
 
+  // ---------------------------------------------------------------------------
+  // Microphone
+  // ---------------------------------------------------------------------------
+
   const toggleMicrophone = async () => {
     if (!roomRef.current) {
-      await connectToLiveKit();
+      if (sessionId) {
+        await connectToLiveKit(sessionId);
+      }
+
       return;
     }
 
@@ -208,8 +301,14 @@ function App() {
       );
 
       setMicEnabled(nextState);
+
+      console.log(
+        `[APP DEBUG] Microphone ${
+          nextState ? "enabled" : "disabled"
+        }.`
+      );
     } catch (err) {
-      console.error("Microphone error:", err);
+      console.error("[APP DEBUG] Microphone error:", err);
 
       setError(
         err.message ||
@@ -217,6 +316,10 @@ function App() {
       );
     }
   };
+
+  // ---------------------------------------------------------------------------
+  // Start interview
+  // ---------------------------------------------------------------------------
 
   const startInterview = async () => {
     setError("");
@@ -227,10 +330,12 @@ function App() {
     }
 
     const newSessionId = `session-${Date.now()}`;
+
     const formData = new FormData();
 
     formData.append("session_id", newSessionId);
     formData.append("total_questions", "5");
+
     formData.append(
       "difficulty_distribution",
       JSON.stringify({
@@ -239,18 +344,27 @@ function App() {
         hard: 1,
       })
     );
+
     formData.append("minimum_questions_per_topic", "1");
+
     formData.append("cv", cvFile);
     formData.append("jd", jdFile);
 
     try {
       setLoading(true);
-      console.log("[APP DEBUG] Starting interview:", newSessionId);
 
-      const response = await fetch(`${API_URL}/interview/start`, {
-        method: "POST",
-        body: formData,
-      });
+      console.log(
+        "[APP DEBUG] Starting interview:",
+        newSessionId
+      );
+
+      const response = await fetch(
+        `${API_URL}/interview/start`,
+        {
+          method: "POST",
+          body: formData,
+        }
+      );
 
       const data = await readResponse(response);
 
@@ -262,45 +376,80 @@ function App() {
         );
       }
 
+      console.log(
+        "[APP DEBUG] Interview started.",
+        {
+          stage: data.interview_stage,
+          type: data.current_question_type,
+          questionId: data.current_question_id,
+        }
+      );
+
       setSessionId(data.session_id);
-      setQuestion(data.current_question);
-      setTopic(data.current_topic);
-      setDifficulty(data.current_difficulty);
-      setQuestionNumber(1);
+
+      applyInterviewState(data);
+
       setAnswer("");
       setResult(null);
       setShowStopModal(false);
       setEndingInterview(false);
+
+      processingAnswerRef.current = false;
+
       setScreen("interview");
 
       /*
-       * Give React a moment to render the interview screen,
-       * then connect the candidate to the LiveKit room.
+       * Wait until the interview screen is rendered before connecting
+       * the browser to the LiveKit room.
        */
       setTimeout(() => {
         connectToLiveKit(newSessionId);
       }, 300);
     } catch (err) {
+      console.error("[APP DEBUG] Start interview error:", err);
+
       setError(err.message);
     } finally {
       setLoading(false);
     }
   };
 
+  // ---------------------------------------------------------------------------
+  // Submit text answer
+  // ---------------------------------------------------------------------------
+
   const submitAnswer = async () => {
     setError("");
+
+    if (!sessionId) {
+      setError("Interview session is not available.");
+      return;
+    }
 
     if (!answer.trim()) {
       setError("Please enter an answer before submitting.");
       return;
     }
 
+    if (processingAnswerRef.current) {
+      console.log(
+        "[APP DEBUG] Answer submission already in progress."
+      );
+
+      return;
+    }
+
+    processingAnswerRef.current = true;
+
     const formData = new FormData();
     formData.append("answer", answer);
 
     try {
       setLoading(true);
-      console.log(`[APP DEBUG] Submitting text answer for ${sessionId}.`);
+
+      console.log(
+        `[APP DEBUG] Submitting text answer for ${sessionId}.`
+      );
 
       const response = await fetch(
         `${API_URL}/interview/${sessionId}/answer`,
@@ -320,41 +469,73 @@ function App() {
         );
       }
 
+      console.log(
+        "[APP DEBUG] Answer processed.",
+        {
+          stage: data.interview_stage,
+          type: data.current_question_type,
+          questionId: data.current_question_id,
+          status: data.interview_status,
+        }
+      );
+
+      // Interview finished.
       if (data.interview_status === "completed") {
-        console.log("[APP DEBUG] Interview completed normally.");
+        console.log(
+          "[APP DEBUG] Interview completed normally."
+        );
+
         await cleanupLiveKit();
 
         setResult(data.final_result);
         setScreen("result");
+
         return;
       }
 
-      setQuestion(data.current_question);
-      setTopic(data.current_topic);
-      setDifficulty(data.current_difficulty);
-      setQuestionNumber((current) => current + 1);
+      // Interview continues.
+      applyInterviewState(data);
+
       setAnswer("");
     } catch (err) {
+      console.error(
+        "[APP DEBUG] Submit answer error:",
+        err
+      );
+
       setError(err.message);
     } finally {
+      processingAnswerRef.current = false;
       setLoading(false);
     }
   };
 
-  // Open a confirmation dialog first so an accidental click cannot end the session.
-  const requestStopInterview = () => {
-    if (!sessionId || endingInterview) return;
+  // ---------------------------------------------------------------------------
+  // Stop interview
+  // ---------------------------------------------------------------------------
 
-    console.log("[APP DEBUG] Stop Interview requested.");
+  const requestStopInterview = () => {
+    if (!sessionId || endingInterview) {
+      return;
+    }
+
+    console.log(
+      "[APP DEBUG] Stop Interview requested."
+    );
+
     setError("");
     setShowStopModal(true);
   };
 
-  // Finalize through FastAPI/LangGraph. The frontend never calculates the score.
+  // ---------------------------------------------------------------------------
+  // Finalize interview
+  // ---------------------------------------------------------------------------
+
   const confirmStopInterview = async () => {
     if (!sessionId) {
       setError("Interview session is not available.");
       setShowStopModal(false);
+
       return;
     }
 
@@ -363,29 +544,43 @@ function App() {
       setLoading(true);
       setError("");
 
-      console.log(`[APP DEBUG] Finalizing interview: ${sessionId}`);
+      console.log(
+        `[APP DEBUG] Finalizing interview: ${sessionId}`
+      );
 
       const response = await fetch(
         `${API_URL}/interview/${sessionId}/finalize`,
-        { method: "POST" }
+        {
+          method: "POST",
+        }
       );
 
       const data = await readResponse(response);
 
       if (!response.ok) {
         throw new Error(
-          data.detail || data.message || "Unable to finalize the interview."
+          data.detail ||
+            data.message ||
+            "Unable to finalize the interview."
         );
       }
 
-      console.log("[APP DEBUG] Interview finalized successfully:", data.final_result);
+      console.log(
+        "[APP DEBUG] Interview finalized successfully:",
+        data.final_result
+      );
 
       await cleanupLiveKit();
+
       setShowStopModal(false);
       setResult(data.final_result);
       setScreen("result");
     } catch (err) {
-      console.error("[APP DEBUG] Finalize interview error:", err);
+      console.error(
+        "[APP DEBUG] Finalize interview error:",
+        err
+      );
+
       setError(err.message);
       setShowStopModal(false);
     } finally {
@@ -394,33 +589,60 @@ function App() {
     }
   };
 
+  // ---------------------------------------------------------------------------
+  // New interview
+  // ---------------------------------------------------------------------------
+
   const startNewInterview = async () => {
     await cleanupLiveKit();
 
     setScreen("setup");
+
     setCvFile(null);
     setJdFile(null);
+
     setSessionId("");
+
     setQuestion("");
     setTopic("");
     setDifficulty("");
+
+    setInterviewStage("");
+    setQuestionType("");
+    setQuestionId("");
+    setParentQuestionId("");
+    setQuestionIndex(0);
+    setFollowUpCount(0);
+
     setAnswer("");
     setQuestionNumber(1);
+
     setResult(null);
     setError("");
+
     setShowStopModal(false);
     setEndingInterview(false);
 
-    console.log("[APP DEBUG] Ready for a new interview.");
+    processingAnswerRef.current = false;
+
+    console.log(
+      "[APP DEBUG] Ready for a new interview."
+    );
   };
 
-  // Reset the internal page position whenever the user moves between
-  // setup, interview, and report screens.
+  // ---------------------------------------------------------------------------
+  // Scroll reset
+  // ---------------------------------------------------------------------------
+
   useEffect(() => {
     if (mainRef.current) {
       mainRef.current.scrollTop = 0;
     }
   }, [screen]);
+
+  // ---------------------------------------------------------------------------
+  // Cleanup on component unmount
+  // ---------------------------------------------------------------------------
 
   useEffect(() => {
     return () => {
@@ -428,10 +650,36 @@ function App() {
     };
   }, []);
 
+  // ---------------------------------------------------------------------------
+  // UI helpers
+  // ---------------------------------------------------------------------------
+
+  const isIntroduction =
+    interviewStage === "introduction" ||
+    questionType === "introduction";
+
+  const isFollowUp =
+    questionType === "follow_up";
+
+  const displayedQuestionNumber =
+    questionType === "primary"
+      ? questionNumber
+      : questionNumber;
+
+  const questionLabel = isIntroduction
+    ? "INTRODUCTION"
+    : isFollowUp
+      ? `FOLLOW-UP ${followUpCount}`
+      : `QUESTION ${displayedQuestionNumber}`;
+
   return (
     <div className="app">
       <div className="ambient ambient-one" />
       <div className="ambient ambient-two" />
+
+      {/* ------------------------------------------------------------------ */}
+      {/* Header */}
+      {/* ------------------------------------------------------------------ */}
 
       <header className="topbar">
         <div className="brand">
@@ -452,11 +700,11 @@ function App() {
             <>
               <div className="live-pill">
                 <i />
-                {voiceConnected ? "Live session" : "Connecting..."}
+                {voiceConnected
+                  ? "Live session"
+                  : "Connecting..."}
               </div>
 
-              {/* Session-level exit action. It is deliberately separated
-                  from the microphone control to avoid accidental endings. */}
               <button
                 className="end-session-button"
                 type="button"
@@ -465,7 +713,10 @@ function App() {
                 aria-label="End interview"
               >
                 <span>■</span>
-                {endingInterview ? "Ending..." : "End interview"}
+
+                {endingInterview
+                  ? "Ending..."
+                  : "End interview"}
               </button>
             </>
           )}
@@ -489,6 +740,10 @@ function App() {
         </div>
       </header>
 
+      {/* ------------------------------------------------------------------ */}
+      {/* Main */}
+      {/* ------------------------------------------------------------------ */}
+
       <main ref={mainRef} className="main-container">
         {error && (
           <div className="error-message">
@@ -496,6 +751,10 @@ function App() {
             {error}
           </div>
         )}
+
+        {/* ================================================================ */}
+        {/* SETUP SCREEN */}
+        {/* ================================================================ */}
 
         {screen === "setup" && (
           <section className="setup-page">
@@ -511,8 +770,9 @@ function App() {
               </h1>
 
               <p>
-                A personalized interview experience built around the role,
-                your CV, and the skills that actually matter.
+                A personalized interview experience built
+                around the role, your CV, and the skills that
+                actually matter.
               </p>
 
               <div className="trust-row">
@@ -525,33 +785,50 @@ function App() {
             <div className="setup-panel">
               <div className="panel-heading">
                 <div>
-                  <span className="panel-kicker">SESSION SETUP</span>
+                  <span className="panel-kicker">
+                    SESSION SETUP
+                  </span>
+
                   <h2>Bring your documents</h2>
                 </div>
 
-                <div className="step-count">01 / 02</div>
+                <div className="step-count">
+                  01 / 02
+                </div>
               </div>
 
               <div className="upload-grid">
+                {/* CV */}
                 <label
-                  className={`upload-card ${cvFile ? "selected" : ""}`}
+                  className={`upload-card ${
+                    cvFile ? "selected" : ""
+                  }`}
                 >
                   <input
                     type="file"
                     accept="application/pdf"
                     onChange={(event) =>
-                      setCvFile(event.target.files?.[0] || null)
+                      setCvFile(
+                        event.target.files?.[0] || null
+                      )
                     }
                   />
 
                   <div className="upload-top">
-                    <div className="file-icon">CV</div>
-                    <span className="upload-arrow">↗</span>
+                    <div className="file-icon">
+                      CV
+                    </div>
+
+                    <span className="upload-arrow">
+                      ↗
+                    </span>
                   </div>
 
                   <div>
                     <h3>Candidate CV</h3>
-                    <p>PDF · Your latest resume</p>
+                    <p>
+                      PDF · Your latest resume
+                    </p>
                   </div>
 
                   <div className="file-status">
@@ -561,30 +838,44 @@ function App() {
                         <span>{cvFile.name}</span>
                       </>
                     ) : (
-                      <span>Drop or choose file</span>
+                      <span>
+                        Drop or choose file
+                      </span>
                     )}
                   </div>
                 </label>
 
+                {/* JD */}
                 <label
-                  className={`upload-card ${jdFile ? "selected" : ""}`}
+                  className={`upload-card ${
+                    jdFile ? "selected" : ""
+                  }`}
                 >
                   <input
                     type="file"
                     accept="application/pdf"
                     onChange={(event) =>
-                      setJdFile(event.target.files?.[0] || null)
+                      setJdFile(
+                        event.target.files?.[0] || null
+                      )
                     }
                   />
 
                   <div className="upload-top">
-                    <div className="file-icon jd">JD</div>
-                    <span className="upload-arrow">↗</span>
+                    <div className="file-icon jd">
+                      JD
+                    </div>
+
+                    <span className="upload-arrow">
+                      ↗
+                    </span>
                   </div>
 
                   <div>
                     <h3>Job Description</h3>
-                    <p>PDF · Role requirements</p>
+                    <p>
+                      PDF · Role requirements
+                    </p>
                   </div>
 
                   <div className="file-status">
@@ -594,7 +885,9 @@ function App() {
                         <span>{jdFile.name}</span>
                       </>
                     ) : (
-                      <span>Drop or choose file</span>
+                      <span>
+                        Drop or choose file
+                      </span>
                     )}
                   </div>
                 </label>
@@ -603,9 +896,10 @@ function App() {
               <div className="setup-footer">
                 <div className="privacy-note">
                   <span>⌾</span>
+
                   <span>
-                    Documents stay private and are used to personalize your
-                    session.
+                    Documents stay private and are used to
+                    personalize your session.
                   </span>
                 </div>
 
@@ -614,7 +908,10 @@ function App() {
                   onClick={startInterview}
                   disabled={loading}
                 >
-                  {loading ? "Preparing..." : "Enter Interview"}
+                  {loading
+                    ? "Preparing..."
+                    : "Enter Interview"}
+
                   {!loading && <span>→</span>}
                 </button>
               </div>
@@ -626,27 +923,45 @@ function App() {
               </span>
 
               <div>
-                <strong>Designed for natural conversation</strong>
+                <strong>
+                  Designed for natural conversation
+                </strong>
+
                 <span>
-                  The interview UI is voice-first. Text answer mode remains
-                  available while the voice layer is connected.
+                  The interview UI is voice-first. Text
+                  answer mode remains available while the
+                  voice layer is connected.
                 </span>
               </div>
             </div>
           </section>
         )}
 
+        {/* ================================================================ */}
+        {/* INTERVIEW SCREEN */}
+        {/* ================================================================ */}
+
         {screen === "interview" && (
           <section className="interview-page">
             <div className="session-top">
               <div>
-                <span className="panel-kicker">AI INTERVIEWER</span>
-                <h1>Let's talk about your experience.</h1>
+                <span className="panel-kicker">
+                  AI INTERVIEWER
+                </span>
+
+                <h1>
+                  {isIntroduction
+                    ? "Let's get to know you."
+                    : "Let's talk about your experience."}
+                </h1>
               </div>
 
               <div className="session-meta">
-                <span>{topic}</span>
-                <span>{difficulty}</span>
+                {topic && <span>{topic}</span>}
+
+                {difficulty && (
+                  <span>{difficulty}</span>
+                )}
               </div>
             </div>
 
@@ -666,6 +981,7 @@ function App() {
 
               <div className="speaking-state">
                 <span className="state-dot" />
+
                 {loading
                   ? "Thinking..."
                   : interviewerSpeaking
@@ -676,26 +992,40 @@ function App() {
               </div>
 
               <div className="wave">
-                {[10, 18, 30, 22, 42, 26, 50, 32, 44, 20, 36, 15, 28].map(
-                  (height, index) => (
-                    <i
-                      key={index}
-                      style={{ height: `${height}px` }}
-                    />
-                  )
-                )}
+                {[
+                  10, 18, 30, 22, 42, 26, 50,
+                  32, 44, 20, 36, 15, 28,
+                ].map((height, index) => (
+                  <i
+                    key={index}
+                    style={{
+                      height: `${height}px`,
+                    }}
+                  />
+                ))}
               </div>
 
               <div className="question-number">
-                QUESTION {questionNumber}
+                {questionLabel}
               </div>
 
-              <p className="voice-question">{question}</p>
+              <p className="voice-question">
+                {question}
+              </p>
+
+              {/* Show follow-up context without exposing hidden evaluation data. */}
+              {isFollowUp && (
+                <div className="follow-up-note">
+                  Follow-up question
+                </div>
+              )}
 
               <div className="voice-controls">
                 <button
                   className={`mic-button ${
-                    micEnabled ? "mic-active" : ""
+                    micEnabled
+                      ? "mic-active"
+                      : ""
                   }`}
                   type="button"
                   aria-label={
@@ -706,7 +1036,9 @@ function App() {
                   onClick={toggleMicrophone}
                   disabled={endingInterview}
                 >
-                  <span>{micEnabled ? "⌁" : "×"}</span>
+                  <span>
+                    {micEnabled ? "⌁" : "×"}
+                  </span>
                 </button>
 
                 <div>
@@ -724,7 +1056,6 @@ function App() {
                 </div>
               </div>
 
-              {/* Separate end control so microphone actions cannot end the interview. */}
               <button
                 className="stop-interview-button"
                 type="button"
@@ -732,54 +1063,89 @@ function App() {
                 disabled={endingInterview}
               >
                 <span>■</span>
-                {endingInterview ? "Ending interview..." : "Stop Interview"}
+
+                {endingInterview
+                  ? "Ending interview..."
+                  : "Stop Interview"}
               </button>
             </div>
 
+            {/* Text fallback remains available for V1 testing. */}
             <details className="text-fallback">
-              <summary>Use text answer for now</summary>
+              <summary>
+                Use text answer for now
+              </summary>
 
               <div className="fallback-body">
                 <textarea
                   value={answer}
-                  onChange={(event) => setAnswer(event.target.value)}
+                  onChange={(event) =>
+                    setAnswer(event.target.value)
+                  }
                   placeholder="Type your answer here..."
                   rows={5}
-                  disabled={loading || endingInterview}
+                  disabled={
+                    loading ||
+                    endingInterview
+                  }
                 />
 
                 <button
                   className="primary-button"
                   onClick={submitAnswer}
-                  disabled={loading || endingInterview}
+                  disabled={
+                    loading ||
+                    endingInterview
+                  }
                 >
-                  {loading ? "Evaluating..." : "Send Answer"}
+                  {loading
+                    ? "Evaluating..."
+                    : "Send Answer"}
+
                   {!loading && <span>→</span>}
                 </button>
               </div>
             </details>
 
             <div className="interview-footnote">
-              <span>SPACE</span> Speak naturally. Take a moment before
+              <span>SPACE</span>
+
+              Speak naturally. Take a moment before
               answering.
             </div>
           </section>
         )}
 
+        {/* ================================================================ */}
+        {/* RESULT SCREEN */}
+        {/* ================================================================ */}
+
         {screen === "result" && result && (
           <section className="result-page">
             <div className="result-hero">
-              <div className="completion-icon">✓</div>
+              <div className="completion-icon">
+                ✓
+              </div>
 
-              <span className="eyebrow">INTERVIEW REPORT</span>
+              <span className="eyebrow">
+                INTERVIEW REPORT
+              </span>
 
-              <h1>Your interview report.</h1>
-              <p>Your assessment is based on the answers evaluated during this interview.</p>
+              <h1>
+                Your interview report.
+              </h1>
+
+              <p>
+                Your assessment is based on the answers
+                evaluated during this interview.
+              </p>
             </div>
 
             <div className="score-layout">
               <div className="score-card">
-                <span>OVERALL SCORE</span>
+                <span>
+                  OVERALL SCORE
+                </span>
 
                 <strong>
                   {result.overall_score}
@@ -790,7 +1156,9 @@ function App() {
                   <i
                     style={{
                       width: `${Math.min(
-                        Number(result.overall_score) * 10,
+                        Number(
+                          result.overall_score
+                        ) * 10,
                         100
                       )}%`,
                     }}
@@ -799,11 +1167,18 @@ function App() {
               </div>
 
               <div className="recommendation-card">
-                <span>RECOMMENDATION</span>
+                <span>
+                  RECOMMENDATION
+                </span>
 
-                <strong>{result.recommendation}</strong>
+                <strong>
+                  {result.recommendation}
+                </strong>
 
-                <p>Based on your overall interview performance.</p>
+                <p>
+                  Based on your overall interview
+                  performance.
+                </p>
               </div>
             </div>
 
@@ -811,34 +1186,51 @@ function App() {
               <div className="result-section">
                 <div className="result-section-title">
                   <span>+</span>
-                  <h3>What stood out</h3>
+                  <h3>
+                    What stood out
+                  </h3>
                 </div>
 
                 {result.strengths?.length ? (
                   <ul>
-                    {result.strengths.map((item, index) => (
-                      <li key={index}>{item}</li>
-                    ))}
+                    {result.strengths.map(
+                      (item, index) => (
+                        <li key={index}>
+                          {item}
+                        </li>
+                      )
+                    )}
                   </ul>
                 ) : (
-                  <p>No strengths recorded.</p>
+                  <p>
+                    No strengths recorded.
+                  </p>
                 )}
               </div>
 
               <div className="result-section">
                 <div className="result-section-title">
                   <span>↗</span>
-                  <h3>Where to improve</h3>
+
+                  <h3>
+                    Where to improve
+                  </h3>
                 </div>
 
                 {result.weaknesses?.length ? (
                   <ul>
-                    {result.weaknesses.map((item, index) => (
-                      <li key={index}>{item}</li>
-                    ))}
+                    {result.weaknesses.map(
+                      (item, index) => (
+                        <li key={index}>
+                          {item}
+                        </li>
+                      )
+                    )}
                   </ul>
                 ) : (
-                  <p>No improvement areas recorded.</p>
+                  <p>
+                    No improvement areas recorded.
+                  </p>
                 )}
               </div>
             </div>
@@ -847,23 +1239,37 @@ function App() {
               className="secondary-button"
               onClick={startNewInterview}
             >
-              Start another interview <span>↗</span>
+              Start another interview
+              <span>↗</span>
             </button>
           </section>
         )}
       </main>
 
+      {/* ------------------------------------------------------------------ */}
+      {/* Footer */}
+      {/* ------------------------------------------------------------------ */}
+
       <footer className="footer">
         <span>INTERVUE AI</span>
-        <span>Private · Personalized · Adaptive</span>
+        <span>
+          Private · Personalized · Adaptive
+        </span>
       </footer>
+
+      {/* ------------------------------------------------------------------ */}
+      {/* Stop Interview Modal */}
+      {/* ------------------------------------------------------------------ */}
 
       {showStopModal && (
         <div
           className="modal-backdrop"
           role="presentation"
           onMouseDown={(event) => {
-            if (event.target === event.currentTarget) {
+            if (
+              event.target ===
+              event.currentTarget
+            ) {
               setShowStopModal(false);
             }
           }}
@@ -874,30 +1280,45 @@ function App() {
             aria-modal="true"
             aria-labelledby="stop-modal-title"
           >
-            <div className="modal-icon">!</div>
-            <span className="panel-kicker">END SESSION</span>
-            <h2 id="stop-modal-title">End this interview?</h2>
+            <div className="modal-icon">
+              !
+            </div>
+
+            <span className="panel-kicker">
+              END SESSION
+            </span>
+
+            <h2 id="stop-modal-title">
+              End this interview?
+            </h2>
+
             <p>
-              Your current interview will be finalized and a report will be
-              generated from the answers evaluated so far.
+              Your current interview will be finalized
+              and a report will be generated from the
+              answers evaluated so far.
             </p>
 
             <div className="modal-actions">
               <button
                 className="modal-cancel-button"
                 type="button"
-                onClick={() => setShowStopModal(false)}
+                onClick={() =>
+                  setShowStopModal(false)
+                }
                 disabled={endingInterview}
               >
                 Cancel
               </button>
+
               <button
                 className="modal-end-button"
                 type="button"
                 onClick={confirmStopInterview}
                 disabled={endingInterview}
               >
-                {endingInterview ? "Finalizing..." : "End Interview"}
+                {endingInterview
+                  ? "Finalizing..."
+                  : "End Interview"}
               </button>
             </div>
           </div>
