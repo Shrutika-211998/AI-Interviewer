@@ -29,6 +29,7 @@ IMPORTANT:
 
 import asyncio
 import os
+import sys
 import time
 from datetime import datetime
 
@@ -105,6 +106,7 @@ IMPORTANT:
 
 import asyncio
 import os
+import sys
 import time
 from datetime import datetime
 
@@ -122,7 +124,6 @@ from livekit.agents import (
     UserStateChangedEvent,
     inference,
 )
-from livekit.plugins import google
 
 
 # =========================================================
@@ -198,10 +199,10 @@ def log_event(message: str) -> None:
     Keeping all custom logs in one format makes it easier
     to follow the complete voice conversation timeline.
     """
-    print(
-        f"\n[DEBUG {now()}] {message}",
-        flush=True,
-    )
+    line = f"\n[DEBUG {now()}] {message}"
+    encoding = sys.stdout.encoding or "utf-8"
+    # Legacy Windows consoles may not support every character in a transcript.
+    print(line.encode(encoding, errors="backslashreplace").decode(encoding), flush=True)
 
 
 def log_separator() -> None:
@@ -317,6 +318,17 @@ Rules:
 # LIVEKIT SERVER
 # =========================================================
 
+def use_windows_sentence_tokenizer():
+    """Avoid the native BlingFire crash in LiveKit 1.8 on Windows."""
+    from livekit.agents.tokenize.basic import SentenceTokenizer
+    from livekit.agents.tts import _provider_format
+
+    def sentence_tokenizer(provider, *, expressive):
+        return SentenceTokenizer(retain_format=True)
+
+    _provider_format.sentence_tokenizer = sentence_tokenizer
+
+
 server = AgentServer()
 
 
@@ -324,11 +336,24 @@ server = AgentServer()
 # CANDIDATE ANSWER → FASTAPI → LANGGRAPH
 # =========================================================
 
+def backend_headers():
+    key = os.environ["INTERVIEW_AGENT_KEY"]
+    return {"Authorization": f"Bearer {key}"}
+
+
+def spoken_question(data: dict) -> str:
+    question = (data.get("current_question") or "").strip()
+    if question and data.get("is_final_question"):
+        return f"This is the final question. {question}"
+    return question
+
+
 async def process_candidate_answer(
     session: AgentSession,
     session_id: str,
     transcript: str,
     interview_state: dict,
+    turn_id: str,
 ):
     """
     Sends the candidate's complete answer to FastAPI.
@@ -421,15 +446,19 @@ async def process_candidate_answer(
         # -------------------------------------------------
 
         async with httpx.AsyncClient(
-            timeout=120.0
+            timeout=120.0, headers=backend_headers()
         ) as client:
 
             response = await client.post(
                 url,
                 data={
                     "answer": transcript,
+                    "turn_id": turn_id,
                 },
             )
+            if response.status_code == 409:
+                # Text fallback may have advanced this turn already.
+                response = await client.get(f"{BACKEND_URL}/interview/{session_id}")
 
         # -------------------------------------------------
         # Backend latency
@@ -449,10 +478,7 @@ async def process_candidate_answer(
         response.raise_for_status()
 
         data = response.json()
-
-        log_event(
-            f"LangGraph response: {data}"
-        )
+        interview_state["turn_id"] = data.get("current_turn_id")
 
         # =================================================
         # INTERVIEW STILL IN PROGRESS
@@ -460,9 +486,7 @@ async def process_candidate_answer(
 
         if data.get("interview_status") != "completed":
 
-            next_question = (
-                data.get("current_question") or ""
-            ).strip()
+            next_question = spoken_question(data)
 
             if not next_question:
 
@@ -498,8 +522,10 @@ async def process_candidate_answer(
                 "TTS REQUEST START"
             )
 
+            # Read the whole question even if the mic picks up noise or echo.
             await session.say(
-                next_question
+                next_question,
+                allow_interruptions=False,
             )
 
             tts_request_time = elapsed(
@@ -542,11 +568,6 @@ async def process_candidate_answer(
             "Final result received from LangGraph."
         )
 
-        log_event(
-            f"Final result: "
-            f"{data.get('final_result')}"
-        )
-
         log_separator()
 
         # -------------------------------------------------
@@ -556,7 +577,8 @@ async def process_candidate_answer(
         # -------------------------------------------------
 
         completion_message = (
-            "Thank you. The interview is now complete."
+            "Thanks, that completes your mock interview. "
+            "I'll show you your feedback now."
         )
 
         tts_request_start = time.perf_counter()
@@ -565,9 +587,17 @@ async def process_candidate_answer(
             "COMPLETION TTS REQUEST START"
         )
 
-        await session.say(
-            completion_message
-        )
+        try:
+            await session.say(
+                completion_message, allow_interruptions=False
+            ).wait_for_playout()
+        finally:
+            if data.get("closing_audio_pending"):
+                async with httpx.AsyncClient(timeout=5.0, headers=backend_headers()) as client:
+                    response = await client.post(
+                        f"{BACKEND_URL}/interview/{session_id}/closing-audio-complete"
+                    )
+                    response.raise_for_status()
 
         log_event(
             "COMPLETION TTS REQUEST COMPLETED "
@@ -619,6 +649,8 @@ async def process_candidate_answer(
         )
 
         log_separator()
+    finally:
+        interview_state["submitting"] = False
 
 
 # =========================================================
@@ -635,6 +667,7 @@ async def entrypoint(ctx: JobContext):
     session_start = time.perf_counter()
 
     # These timestamps help us calculate real latency.
+    candidate_speaking = False
     user_speech_start_time = None
     user_speech_end_time = None
     last_transcript_time = None
@@ -646,6 +679,8 @@ async def entrypoint(ctx: JobContext):
 
     interview_state = {
         "completed": False,
+        "turn_id": "",
+        "submitting": False,
     }
 
     # -----------------------------------------------------
@@ -704,27 +739,13 @@ async def entrypoint(ctx: JobContext):
     # This bypasses LiveKit Inference, which is the path
     # currently returning HTTP 429 in our project.
     #
-    # Gemini STT through the Google plugin is non-streaming.
-    # AgentSession uses its built-in VAD to collect a complete
-    # speech segment before sending it to Gemini.
+    # Use the streaming transcription model through the same LiveKit
+    # project as TTS. The Google Cloud speech client is not needed here.
+    if sys.platform == "win32":
+        use_windows_sentence_tokenizer()
 
-    log_event(
-        "Creating direct Google Gemini STT..."
-    )
-    print("DEBUG: Creating STT with direct Google API")
-    print("DEBUG: STT model = gemini-3.6-flash")
-
-    stt = google.STT(
-        model="gemini-3.6-flash",
-        api_key=os.getenv("GOOGLE_API_KEY"),
-        languages=["en-US"],
-    )
-
-    log_event(
-        "Direct Google Gemini STT created "
-        f"in {elapsed(session_start):.3f}s"
-    )
-
+    stt = inference.STT(model="google/gemini-3.5-transcribe-live", language="en")
+    log_event("LiveKit streaming STT created.")
 
     # =====================================================
     # LIVEKIT INFERENCE TTS
@@ -794,11 +815,13 @@ async def entrypoint(ctx: JobContext):
         ending are different events.
         """
 
+        nonlocal candidate_speaking
         nonlocal user_speech_start_time
         nonlocal user_speech_end_time
 
         new_state = event.new_state
         old_state = event.old_state
+        candidate_speaking = new_state == "speaking"
 
         # -------------------------------------------------
         # USER STARTED SPEAKING
@@ -1019,10 +1042,11 @@ async def entrypoint(ctx: JobContext):
             return
 
         # -------------------------------------------------
-        # Ignore interim transcript.
+        # Ignore interim transcripts and input while advancing the turn.
         # -------------------------------------------------
 
-        if not event.is_final:
+        turn_id = interview_state["turn_id"]
+        if not event.is_final or not turn_id or interview_state["submitting"]:
             return
 
         # -------------------------------------------------
@@ -1072,13 +1096,6 @@ async def entrypoint(ctx: JobContext):
             "FINAL TRANSCRIPT BUFFERED"
         )
 
-        log_event(
-            f"New segment: {transcript}"
-        )
-
-        log_event(
-            f"Current buffered answer: {answer_buffer}"
-        )
 
         log_event(
             "Buffered answer length: "
@@ -1143,9 +1160,18 @@ async def entrypoint(ctx: JobContext):
                 # Give candidate time to continue speaking.
                 # -------------------------------------------------
 
-                await asyncio.sleep(
-                    ANSWER_BUFFER_GRACE_PERIOD
-                )
+                # A partial FINAL transcript can arrive before the candidate
+                # resumes speaking. Wait for silence after the latest speech
+                # end or transcript, whichever was later, before submitting.
+                while not interview_state["completed"]:
+                    if candidate_speaking:
+                        await asyncio.sleep(0.2)
+                        continue
+                    last_activity = max(last_transcript_time or 0, user_speech_end_time or 0)
+                    remaining = ANSWER_BUFFER_GRACE_PERIOD - (time.perf_counter() - last_activity)
+                    if remaining <= 0:
+                        break
+                    await asyncio.sleep(min(remaining, 0.2))
 
                 # -------------------------------------------------
                 # Safety check before sending.
@@ -1158,6 +1184,10 @@ async def entrypoint(ctx: JobContext):
                         "buffer flush."
                     )
 
+                    return
+
+                if interview_state["submitting"] or turn_id != interview_state["turn_id"]:
+                    answer_buffer = ""
                     return
 
                 final_answer = answer_buffer.strip()
@@ -1200,9 +1230,6 @@ async def entrypoint(ctx: JobContext):
                     "ANSWER BUFFER FLUSHED"
                 )
 
-                log_event(
-                    f"Final candidate answer: {final_answer}"
-                )
 
                 log_event(
                     "Final answer length: "
@@ -1219,12 +1246,14 @@ async def entrypoint(ctx: JobContext):
                 # Send the COMPLETE buffered answer to FastAPI.
                 # -------------------------------------------------
 
+                interview_state["submitting"] = True
                 asyncio.create_task(
                     process_candidate_answer(
                         session=session,
                         session_id=session_id,
                         transcript=final_answer,
                         interview_state=interview_state,
+                        turn_id=turn_id,
                     )
                 )
 
@@ -1330,7 +1359,7 @@ async def entrypoint(ctx: JobContext):
         )
 
         async with httpx.AsyncClient(
-            timeout=30.0
+            timeout=30.0, headers=backend_headers()
         ) as client:
 
             response = await client.get(
@@ -1349,18 +1378,16 @@ async def entrypoint(ctx: JobContext):
         response.raise_for_status()
 
         interview_data = response.json()
+        interview_state["turn_id"] = interview_data.get("current_turn_id") or ""
+        if interview_data.get("interview_status") == "completed":
+            interview_state["completed"] = True
+            return
 
         log_event(
             f"Current interview state: {interview_data}"
         )
 
-        current_question = (
-            interview_data.get(
-                "current_question",
-                "",
-            )
-            or ""
-        ).strip()
+        current_question = spoken_question(interview_data)
 
         interview_status = (
             interview_data.get(
@@ -1433,7 +1460,8 @@ async def entrypoint(ctx: JobContext):
     greeting_start = time.perf_counter()
 
     await session.say(
-        greeting
+        greeting,
+        allow_interruptions=False,
     )
 
     log_event(
@@ -1460,7 +1488,8 @@ async def entrypoint(ctx: JobContext):
         question_start = time.perf_counter()
 
         await session.say(
-            current_question
+            current_question,
+            allow_interruptions=False,
         )
 
         log_event(

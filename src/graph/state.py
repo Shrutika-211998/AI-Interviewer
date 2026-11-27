@@ -8,6 +8,7 @@ class InterviewConfig(TypedDict):
 class InterviewState(TypedDict):
     interview_config: InterviewConfig
     session_id: str
+    session_token_digest: str
 
     candidate_profile: dict[str, Any]
     jd_requirements: dict[str, Any]
@@ -38,3 +39,15 @@ class InterviewState(TypedDict):
     jd_text: str
     cv_file_path: str
     jd_file_path: str
+    interview_stage: str
+    current_question_type: str
+    current_question_id: str
+    current_parent_question_id: str
+    current_turn_id: str
+    current_follow_up_count: int
+    max_follow_ups_per_question: int
+    current_decision: str
+    current_evaluation: Any
+
+    completion_origin: str
+    closing_audio_complete: bool

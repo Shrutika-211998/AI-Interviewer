@@ -7,7 +7,7 @@ import {
 import "./index.css";
 
 const API_URL = "/api";
-const LIVEKIT_URL = "wss://ai-interviewer-ylpcc1pi.livekit.cloud";
+
 
 function App() {
   const [theme, setTheme] = useState(() => {
@@ -20,6 +20,9 @@ function App() {
   const [jdFile, setJdFile] = useState(null);
 
   const [sessionId, setSessionId] = useState("");
+  const turnIdRef = useRef("");
+  const sessionTokenRef = useRef("");
+  const sessionHeaders = () => ({ Authorization: `Bearer ${sessionTokenRef.current}` });
 
   // Current LangGraph interview state.
   const [question, setQuestion] = useState("");
@@ -34,6 +37,10 @@ function App() {
 
   const [answer, setAnswer] = useState("");
   const [questionNumber, setQuestionNumber] = useState(1);
+  const [totalQuestions, setTotalQuestions] = useState(0);
+  const [isFinalQuestion, setIsFinalQuestion] = useState(false);
+  const [preparingFeedback, setPreparingFeedback] = useState(false);
+  const [reviewingAnswer, setReviewingAnswer] = useState(false);
 
   const [result, setResult] = useState(null);
 
@@ -42,6 +49,7 @@ function App() {
   const [showStopModal, setShowStopModal] = useState(false);
   const [error, setError] = useState("");
 
+  const [voiceAvailable, setVoiceAvailable] = useState(false);
   const [voiceConnected, setVoiceConnected] = useState(false);
   const [micEnabled, setMicEnabled] = useState(false);
   const [interviewerSpeaking, setInterviewerSpeaking] = useState(false);
@@ -52,6 +60,7 @@ function App() {
 
   // Prevent multiple answer requests from being sent at the same time.
   const processingAnswerRef = useRef(false);
+  const submissionVersion = useRef(0);
 
   // ---------------------------------------------------------------------------
   // Theme
@@ -107,6 +116,14 @@ function App() {
      * The frontend only displays the state returned by the backend.
      */
 
+    const turnId = data.current_turn_id || "";
+    if (turnId !== turnIdRef.current) {
+      turnIdRef.current = turnId;
+      setAnswer("");
+    }
+    setReviewingAnswer(Boolean(data.reviewing_answer));
+    setTotalQuestions(data.total_questions || 0);
+    setIsFinalQuestion(Boolean(data.is_final_question));
     setQuestion(data.current_question || "");
     setTopic(data.current_topic || "");
     setDifficulty(data.current_difficulty || "");
@@ -133,7 +150,7 @@ function App() {
      * Introduction and follow-up questions should not increment the
      * displayed primary question number.
      */
-    if (data.current_question_type === "primary") {
+    if (["primary", "follow_up"].includes(data.current_question_type)) {
       setQuestionNumber(
         Number.isFinite(Number(data.current_question_index))
           ? Number(data.current_question_index) + 1
@@ -187,7 +204,8 @@ function App() {
       setError("");
 
       const response = await fetch(
-        `${API_URL}/livekit/token?room=${encodeURIComponent(roomName)}`
+        `${API_URL}/livekit/token?room=${encodeURIComponent(roomName)}`,
+        { headers: sessionHeaders() }
       );
 
       const data = await readResponse(response);
@@ -246,6 +264,7 @@ function App() {
       );
 
       room.on(RoomEvent.Disconnected, () => {
+        if (roomRef.current === room) roomRef.current = null;
         console.log("[APP DEBUG] LiveKit disconnected.");
 
         setVoiceConnected(false);
@@ -253,7 +272,7 @@ function App() {
         setInterviewerSpeaking(false);
       });
 
-      await room.connect(LIVEKIT_URL, data.token);
+      await room.connect(data.server_url, data.token);
 
       roomRef.current = room;
 
@@ -329,11 +348,8 @@ function App() {
       return;
     }
 
-    const newSessionId = `session-${Date.now()}`;
-
     const formData = new FormData();
 
-    formData.append("session_id", newSessionId);
     formData.append("total_questions", "5");
 
     formData.append(
@@ -353,10 +369,7 @@ function App() {
     try {
       setLoading(true);
 
-      console.log(
-        "[APP DEBUG] Starting interview:",
-        newSessionId
-      );
+      console.log("[APP DEBUG] Starting interview.");
 
       const response = await fetch(
         `${API_URL}/interview/start`,
@@ -385,6 +398,8 @@ function App() {
         }
       );
 
+      sessionTokenRef.current = data.session_token;
+      setVoiceAvailable(data.voice_available);
       setSessionId(data.session_id);
 
       applyInterviewState(data);
@@ -402,9 +417,9 @@ function App() {
        * Wait until the interview screen is rendered before connecting
        * the browser to the LiveKit room.
        */
-      setTimeout(() => {
-        connectToLiveKit(newSessionId);
-      }, 300);
+      if (data.voice_available) {
+        setTimeout(() => connectToLiveKit(data.session_id), 300);
+      }
     } catch (err) {
       console.error("[APP DEBUG] Start interview error:", err);
 
@@ -440,9 +455,11 @@ function App() {
     }
 
     processingAnswerRef.current = true;
+    submissionVersion.current += 1;
 
     const formData = new FormData();
     formData.append("answer", answer);
+    formData.append("turn_id", turnIdRef.current);
 
     try {
       setLoading(true);
@@ -455,6 +472,7 @@ function App() {
         `${API_URL}/interview/${sessionId}/answer`,
         {
           method: "POST",
+          headers: sessionHeaders(),
           body: formData,
         }
       );
@@ -552,6 +570,7 @@ function App() {
         `${API_URL}/interview/${sessionId}/finalize`,
         {
           method: "POST",
+          headers: sessionHeaders(),
         }
       );
 
@@ -565,10 +584,7 @@ function App() {
         );
       }
 
-      console.log(
-        "[APP DEBUG] Interview finalized successfully:",
-        data.final_result
-      );
+      console.log("[APP DEBUG] Interview finalized successfully.");
 
       await cleanupLiveKit();
 
@@ -590,6 +606,52 @@ function App() {
   };
 
   // ---------------------------------------------------------------------------
+  // Sync questions and completion when the voice agent submits an answer.
+  useEffect(() => {
+    if (screen !== "interview" || !sessionId) return;
+
+    const controller = new AbortController();
+    let timer;
+    let closingSince;
+    const sync = async () => {
+      const version = submissionVersion.current;
+      try {
+        const response = await fetch(
+          `${API_URL}/interview/${sessionId}`,
+          { signal: controller.signal, headers: sessionHeaders() }
+        );
+        if (!response.ok) return;
+        const data = await readResponse(response);
+        if (controller.signal.aborted || processingAnswerRef.current ||
+            version !== submissionVersion.current) return;
+        if (data.interview_status === "completed") {
+          if (data.closing_audio_pending && roomRef.current) {
+            closingSince ??= Date.now();
+            if (Date.now() - closingSince < 15000) {
+              setPreparingFeedback(true);
+              return;
+            }
+          }
+          setPreparingFeedback(false);
+          setResult(data.final_result);
+          setScreen("result");
+          await cleanupLiveKit();
+        } else {
+          applyInterviewState(data);
+        }
+      } catch (err) {
+        if (!controller.signal.aborted) console.warn("Interview sync failed", err);
+      } finally {
+        if (!controller.signal.aborted) timer = setTimeout(sync, 1500);
+      }
+    };
+    timer = setTimeout(sync, 1500);
+    return () => {
+      controller.abort();
+      clearTimeout(timer);
+    };
+  }, [screen, sessionId]);
+
   // New interview
   // ---------------------------------------------------------------------------
 
@@ -597,11 +659,15 @@ function App() {
     await cleanupLiveKit();
 
     setScreen("setup");
+    setPreparingFeedback(false);
+    setTotalQuestions(0);
+    setIsFinalQuestion(false);
 
     setCvFile(null);
     setJdFile(null);
 
     setSessionId("");
+    sessionTokenRef.current = "";
 
     setQuestion("");
     setTopic("");
@@ -661,16 +727,14 @@ function App() {
   const isFollowUp =
     questionType === "follow_up";
 
-  const displayedQuestionNumber =
-    questionType === "primary"
-      ? questionNumber
-      : questionNumber;
-
+  const questionProgress = totalQuestions
+    ? "Question " + questionNumber + " of " + totalQuestions
+    : "Question " + questionNumber;
   const questionLabel = isIntroduction
-    ? "INTRODUCTION"
+    ? "Introduction"
     : isFollowUp
-      ? `FOLLOW-UP ${followUpCount}`
-      : `QUESTION ${displayedQuestionNumber}`;
+      ? questionProgress + " · Follow-up " + followUpCount
+      : questionProgress + (isFinalQuestion ? " · Final question" : "");
 
   return (
     <div className="app">
@@ -700,16 +764,14 @@ function App() {
             <>
               <div className="live-pill">
                 <i />
-                {voiceConnected
-                  ? "Live session"
-                  : "Connecting..."}
+                {!voiceAvailable ? "Text interview" : voiceConnected ? "Live session" : "Voice disconnected"}
               </div>
 
               <button
                 className="end-session-button"
                 type="button"
                 onClick={requestStopInterview}
-                disabled={endingInterview}
+                disabled={endingInterview || preparingFeedback}
                 aria-label="End interview"
               >
                 <span>■</span>
@@ -941,7 +1003,13 @@ function App() {
         {/* INTERVIEW SCREEN */}
         {/* ================================================================ */}
 
-        {screen === "interview" && (
+        {screen === "interview" && preparingFeedback && (
+          <section className="result-page" role="status">
+            <div className="result-hero"><h1>Preparing your feedback…</h1></div>
+          </section>
+        )}
+
+        {screen === "interview" && !preparingFeedback && (
           <section className="interview-page">
             <div className="session-top">
               <div>
@@ -982,13 +1050,13 @@ function App() {
               <div className="speaking-state">
                 <span className="state-dot" />
 
-                {loading
-                  ? "Thinking..."
+                {loading || reviewingAnswer
+                  ? "Reviewing your answer…"
                   : interviewerSpeaking
                     ? "Interviewer is speaking"
                     : voiceConnected
-                      ? "Interviewer is listening"
-                      : "Connecting voice..."}
+                      ? "Listening…"
+                      : voiceAvailable ? "Voice disconnected" : "Type your answer below"}
               </div>
 
               <div className="wave">
@@ -1020,7 +1088,7 @@ function App() {
                 </div>
               )}
 
-              <div className="voice-controls">
+              {voiceAvailable && <div className="voice-controls">
                 <button
                   className={`mic-button ${
                     micEnabled
@@ -1054,26 +1122,14 @@ function App() {
                       : "Connecting to voice interviewer..."}
                   </small>
                 </div>
-              </div>
+              </div>}
 
-              <button
-                className="stop-interview-button"
-                type="button"
-                onClick={requestStopInterview}
-                disabled={endingInterview}
-              >
-                <span>■</span>
-
-                {endingInterview
-                  ? "Ending interview..."
-                  : "Stop Interview"}
-              </button>
             </div>
 
             {/* Text fallback remains available for V1 testing. */}
-            <details className="text-fallback">
+            <details className="text-fallback" open={!voiceAvailable || undefined}>
               <summary>
-                Use text answer for now
+                {voiceAvailable ? "Use text answer for now" : "Text answer"}
               </summary>
 
               <div className="fallback-body">
@@ -1107,12 +1163,12 @@ function App() {
               </div>
             </details>
 
-            <div className="interview-footnote">
+            {voiceAvailable && <div className="interview-footnote">
               <span>SPACE</span>
 
               Speak naturally. Take a moment before
               answering.
-            </div>
+            </div>}
           </section>
         )}
 
@@ -1122,118 +1178,48 @@ function App() {
 
         {screen === "result" && result && (
           <section className="result-page">
-            <div className="result-hero">
-              <div className="completion-icon">
-                ✓
-              </div>
+            <header className="result-hero">
+              <h1>Interview report</h1>
+              {result.evaluation_mode === "mock" && <p>Sample scoring is on.</p>}
+            </header>
 
-              <span className="eyebrow">
-                INTERVIEW REPORT
-              </span>
-
-              <h1>
-                Your interview report.
-              </h1>
-
-              <p>
-                Your assessment is based on the answers
-                evaluated during this interview.
-              </p>
+            <div className="score-card">
+              <span>{result.evaluation_mode === "mock" ? "PRACTICE SCORE" : "KPI SCORE"}</span>
+              <strong>
+                {result.overall_score ?? "No score"}
+                {result.overall_score != null && <small>/10</small>}
+              </strong>
+              <p>{result.questions_answered} of {result.total_questions} primary questions answered</p>
             </div>
 
-            <div className="score-layout">
-              <div className="score-card">
-                <span>
-                  OVERALL SCORE
-                </span>
-
-                <strong>
-                  {result.overall_score}
-                  <small>/10</small>
-                </strong>
-
-                <div className="score-line">
-                  <i
-                    style={{
-                      width: `${Math.min(
-                        Number(
-                          result.overall_score
-                        ) * 10,
-                        100
-                      )}%`,
-                    }}
-                  />
-                </div>
-              </div>
-
-              <div className="recommendation-card">
-                <span>
-                  RECOMMENDATION
-                </span>
-
-                <strong>
-                  {result.recommendation}
-                </strong>
-
+            <section className="result-section">
+              <h2>Why this score</h2>
+              {result.score_basis && <p>{result.score_basis}</p>}
+              {result.kpi_scores && (
                 <p>
-                  Based on your overall interview
-                  performance.
+                  Technical accuracy {result.kpi_scores.correctness}/4 · Criteria coverage {result.kpi_scores.criteria_coverage}/3
+                  {" · Relevance "}{result.kpi_scores.relevance}/{result.kpi_scores.confidence == null ? 2 : 1}
+                  {" · Explanation "}{result.kpi_scores.explanation}/1
+                  {result.kpi_scores.confidence != null && (
+                    <> · Confidence {result.kpi_scores.confidence}/1</>
+                  )}
                 </p>
-              </div>
-            </div>
+              )}
+              <ul>
+                {(result.score_reasons?.length ? result.score_reasons : result.strengths || [])
+                  .map((reason) => <li key={reason}>{reason}</li>)}
+              </ul>
+            </section>
 
-            <div className="result-grid">
-              <div className="result-section">
-                <div className="result-section-title">
-                  <span>+</span>
-                  <h3>
-                    What stood out
-                  </h3>
-                </div>
-
-                {result.strengths?.length ? (
-                  <ul>
-                    {result.strengths.map(
-                      (item, index) => (
-                        <li key={index}>
-                          {item}
-                        </li>
-                      )
-                    )}
-                  </ul>
-                ) : (
-                  <p>
-                    No strengths recorded.
-                  </p>
-                )}
-              </div>
-
-              <div className="result-section">
-                <div className="result-section-title">
-                  <span>↗</span>
-
-                  <h3>
-                    Where to improve
-                  </h3>
-                </div>
-
-                {result.weaknesses?.length ? (
-                  <ul>
-                    {result.weaknesses.map(
-                      (item, index) => (
-                        <li key={index}>
-                          {item}
-                        </li>
-                      )
-                    )}
-                  </ul>
-                ) : (
-                  <p>
-                    No improvement areas recorded.
-                  </p>
-                )}
-              </div>
-            </div>
+            <section className="result-section">
+              <h2>What to improve</h2>
+              {(result.improvement_steps?.length || result.weaknesses?.length) ? (
+                <ul>
+                  {(result.improvement_steps?.length ? result.improvement_steps : result.weaknesses)
+                    .map((step) => <li key={step}>{step}</li>)}
+                </ul>
+              ) : <p>Complete more questions to get targeted feedback.</p>}
+            </section>
 
             <button
               className="secondary-button"

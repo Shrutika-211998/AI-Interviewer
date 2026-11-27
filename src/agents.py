@@ -1,8 +1,11 @@
+import os
+
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field
 
-from langchain_google_genai import ChatGoogleGenerativeAI
+import requests
 from langchain_core.prompts import ChatPromptTemplate
+from langchain_core.runnables import RunnableLambda
 
 
 # =========================================================
@@ -111,12 +114,25 @@ class InterviewQuestion(BaseModel):
 # =========================================================
 
 # Structured output produced by the answer evaluator.
+class AnswerKpis(BaseModel):
+    correctness: int = Field(ge=0, le=4)
+    criteria_coverage: int = Field(ge=0, le=3)
+    # Older checkpoints used two relevance points and had no confidence KPI.
+    relevance: int = Field(ge=0, le=2)
+    explanation: int = Field(ge=0, le=1)
+    confidence: int | None = Field(default=None, ge=0, le=1)
+
+
 class AnswerEvaluation(BaseModel):
     score: int = Field(
         ge=0,
         le=10,
         description="Overall technical answer score from 0 to 10"
     )
+
+    kpis: AnswerKpis | None = None
+    evidence_quote: str = Field(default="", description="Short verbatim excerpt of the answer supporting the evaluation")
+    next_attempt: str = Field(default="", description="One concrete change to make in the next attempt")
 
     correctness: str = Field(
         description=(
@@ -173,9 +189,32 @@ class InterviewPlan(BaseModel):
 # and answer evaluation.
 #
 # The API key is loaded from the environment by load_dotenv().
-llm = ChatGoogleGenerativeAI(
-    model="gemini-3.6-flash",
-)
+def structured_gemini(schema):
+    def evaluate(prompt):
+        key = os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY")
+        if not key:
+            raise RuntimeError("Configure GOOGLE_API_KEY for live evaluation.")
+
+        model = os.getenv("GEMINI_MODEL") or "gemini-3.1-flash-lite"
+        messages = prompt.to_messages()
+        response = requests.post(
+            f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+            headers={"x-goog-api-key": key},
+            json={
+                "systemInstruction": {"parts": [{"text": messages[0].content}]},
+                "contents": [{"role": "user", "parts": [{"text": messages[-1].content}]}],
+                "generationConfig": {
+                    "responseMimeType": "application/json",
+                    "responseJsonSchema": schema.model_json_schema(),
+                },
+            },
+            timeout=25,
+        )
+        response.raise_for_status()
+        parts = response.json()["candidates"][0]["content"]["parts"]
+        return schema.model_validate_json("".join(part["text"] for part in parts if "text" in part))
+
+    return RunnableLambda(evaluate)
 
 
 # =========================================================
@@ -217,7 +256,7 @@ Return:
 # Convert Gemini output into the CandidateProfile Pydantic model.
 cv_chain = (
     cv_prompt
-    | llm.with_structured_output(CandidateProfile)
+    | structured_gemini(CandidateProfile)
 )
 
 
@@ -259,7 +298,7 @@ Return structured information about:
 # Convert Gemini output into the JobDescription Pydantic model.
 jd_chain = (
     jd_prompt
-    | llm.with_structured_output(JobDescription)
+    | structured_gemini(JobDescription)
 )
 
 
@@ -302,6 +341,10 @@ INTERVIEW PLANNING RULES
   where appropriate.
 
 - Questions must be relevant to the target technical role.
+
+- When the CV lists a project that supports a JD responsibility, cite that project
+  and ask how the candidate would apply or adapt their approach to that responsibility.
+  Ask what they personally did and how they verified the result.
 
 - Do not invent candidate experience.
 
@@ -377,7 +420,7 @@ Interview Configuration:
 # Generate the complete structured interview plan.
 question_planner_chain = (
     question_planner_prompt
-    | llm.with_structured_output(InterviewPlan)
+    | structured_gemini(InterviewPlan)
 )
 
 
@@ -500,6 +543,19 @@ appropriately low scores.
 
 Be fair about wording and grammar.
 
+Score the answer using these four KPIs and always fill the kpis object:
+- correctness: 0–4 for accurate technical claims
+- criteria_coverage: 0–3 for the important evaluation criteria addressed
+- relevance: 0–1 for directly answering the question
+- explanation: 0–1 for a clear reasoning step or a useful example
+- confidence: 0–1 for giving a clear, direct answer and expressing uncertainty
+  appropriately. Assess how the candidate phrases the answer. Do not infer their
+  feelings from the transcript or penalize pauses, fillers, accent, or speech rate.
+The overall score is the sum. Explain the score using observed strengths and
+missing points, including delivery when it affected the confidence point.
+For evidence_quote, copy a short contiguous excerpt from the candidate answer
+verbatim. Leave it empty when there is no useful excerpt. For next_attempt,
+suggest one technically specific action the candidate can practice next.
 Return only the structured evaluation.
 """,
         ),
@@ -532,5 +588,5 @@ Candidate Answer:
 # Generate a structured AnswerEvaluation object.
 evaluation_chain = (
     evaluation_prompt
-    | llm.with_structured_output(AnswerEvaluation)
+    | structured_gemini(AnswerEvaluation)
 )

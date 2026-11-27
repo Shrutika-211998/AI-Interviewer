@@ -4,6 +4,7 @@ from src.graph.basic_state_graph import final_result_node
 
 # Test final result calculation without making an LLM API call.
 fake_state = {
+    "interview_config": {"total_questions": 2},
     "evaluation_history": [
         EvaluationRecord(
             question="Explain Python decorators.",

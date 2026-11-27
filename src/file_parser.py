@@ -31,6 +31,9 @@ def extract_text_from_pdf(file_path: str) -> str:
         )
 
     # Normalize excessive whitespace produced by PDF extraction.
-    extracted_text = re.sub(r"\s+", " ", extracted_text).strip()
+    extracted_text = "\n".join(
+        re.sub(r"\s+", " ", line).strip()
+        for line in extracted_text.splitlines() if line.strip()
+    )
 
     return extracted_text

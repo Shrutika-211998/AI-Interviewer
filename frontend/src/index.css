@@ -1861,3 +1861,23 @@ button:disabled {
     grid-template-columns: 1fr;
   }
 }
+
+/* Keep the score and the two feedback sections easy to scan. */
+.result-page {
+  height: auto;
+  justify-content: flex-start;
+  gap: 16px;
+}
+
+.result-hero p,
+.result-section p,
+.result-section li,
+.score-card p {
+  font-size: 0.9rem;
+  line-height: 1.5;
+}
+
+.result-section h2 {
+  font-size: 1.2rem;
+  margin: 0 0 12px;
+}
